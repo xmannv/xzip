@@ -596,10 +596,50 @@ final class AppModel {
         // No security-scope bracket: the app is not sandboxed (see
         // XZip.entitlements), so it granted nothing — and it released on return,
         // long before the extraction it was supposed to cover had run.
+        let selectedPaths = Set(selectedEntries)
+        let selected = archiveEntries.filter { selectedPaths.contains($0.path) }
+        if !selectedPaths.isEmpty, selected.count == selectedPaths.count {
+            extractSelection(selected, to: place.url)
+            return
+        }
         startExtraction(
             archive: archive,
             destination: ExtractionDestination.folder(for: archive, in: place.url),
             selectedEntries: selectedEntries
+        )
+    }
+
+    /// Quick "Extract to" destination. With a browser selection, exactly those
+    /// items land in `targetFolder`, each directly under its own name; with no
+    /// selection the whole archive extracts into a folder named after it, the
+    /// historical quick-extract behaviour.
+    func extractToFolder(_ targetFolder: URL) {
+        guard let archive = currentArchive?.url else { return }
+        let selected = selectedArchiveEntries
+        guard !selected.isEmpty else {
+            startExtraction(
+                archive: archive,
+                destination: ExtractionDestination.folder(for: archive, in: targetFolder)
+            )
+            return
+        }
+        extractSelection(selected, to: targetFolder)
+    }
+
+    /// Place selected items directly in `targetFolder` — no archive-named
+    /// wrapper and no in-archive parent path, so a nested file the user picked
+    /// lands as `Downloads/Info.plist`, matching drag-out.
+    func extractSelection(_ entries: [ArchiveEntry], to targetFolder: URL) {
+        guard let archive = currentArchive?.url, !entries.isEmpty else { return }
+        startExtraction(
+            archive: archive,
+            selectedEntries: entries.map(\.path),
+            placement: SelectionPlacement(
+                targetFolder: targetFolder,
+                items: entries.map {
+                    SelectionPlacement.Item(archivePath: $0.path, name: $0.name)
+                }
+            )
         )
     }
 
@@ -609,6 +649,11 @@ final class AppModel {
     /// Falls back to a flat list if the archive has no directory structure.
     var visibleEntries: [ArchiveEntry] {
         ArchiveBrowsing.visibleEntries(archiveEntries, currentFolderPath: currentFolderPath)
+    }
+
+    /// Rows currently selected in the archive table.
+    var selectedArchiveEntries: [ArchiveEntry] {
+        archiveEntries.filter { selectedArchiveEntryIDs.contains($0.id) }
     }
 
     /// Breadcrumb components from archive root to the current folder.
@@ -829,9 +874,15 @@ final class AppModel {
         archive: URL,
         destination: URL? = nil,
         selectedEntries: [String] = [],
-        allowRememberedCredential: Bool = true
+        allowRememberedCredential: Bool = true,
+        placement: SelectionPlacement? = nil
     ) {
+        // A placement extracts into a hidden staging directory inside the
+        // destination folder, then relocates each selected item to its flat
+        // name (see `SelectionPlacementRelocation`). A retry passes the staging
+        // destination explicitly so it reuses the same private directory.
         let destination = destination
+            ?? placement.map { SelectionPlacement.stagingDirectory(in: $0.targetFolder) }
             ?? archive.deletingLastPathComponent()
                 .appendingPathComponent(archive.deletingPathExtension().lastPathComponent)
 
@@ -847,7 +898,8 @@ final class AppModel {
                 policy: policy,
                 selectedEntries: selectedEntries,
                 requestGeneration: requestGeneration,
-                allowRememberedCredential: allowRememberedCredential
+                allowRememberedCredential: allowRememberedCredential,
+                placement: placement
             )
         }
     }
@@ -858,7 +910,8 @@ final class AppModel {
         policy: ConflictPolicy,
         selectedEntries: [String],
         requestGeneration: UInt64,
-        allowRememberedCredential: Bool
+        allowRememberedCredential: Bool,
+        placement: SelectionPlacement?
     ) async {
         let existingFilePolicy: ExistingFilePolicy
         switch policy {
@@ -956,7 +1009,8 @@ final class AppModel {
                     self?.startExtraction(
                         archive: archive,
                         destination: destination,
-                        selectedEntries: selectedEntries
+                        selectedEntries: selectedEntries,
+                        placement: placement
                     )
                 }
             default:
@@ -974,14 +1028,16 @@ final class AppModel {
                 await performExtractionUsingCurrentCredential(
                     preflight: preflight,
                     replacementApproval: nil,
-                    authenticateSavedCredential: false
+                    authenticateSavedCredential: false,
+                    placement: placement
                 )
             } else {
                 credentialLeaseTransferred = performExtraction(
                     preflight: preflight,
                     password: password,
                     replacementApproval: nil,
-                    credentialLease: credentialLease
+                    credentialLease: credentialLease,
+                    placement: placement
                 )
             }
             return
@@ -1015,7 +1071,8 @@ final class AppModel {
                     destination: destination,
                     selectedEntries: selectedEntries,
                     requestGeneration: requestGeneration,
-                    allowRememberedCredential: allowRememberedCredential
+                    allowRememberedCredential: allowRememberedCredential,
+                    placement: placement
                 )
             },
             cancel: { [weak self] in
@@ -1038,7 +1095,8 @@ final class AppModel {
         destination: URL,
         selectedEntries: [String],
         requestGeneration: UInt64,
-        allowRememberedCredential: Bool
+        allowRememberedCredential: Bool,
+        placement: SelectionPlacement?
     ) {
         guard pendingConflict?.id == id else { return }
         pendingConflict = nil
@@ -1049,7 +1107,8 @@ final class AppModel {
                     preflight: preflight,
                     replacementApproval:
                         preflight.makeDestructiveReplacementApproval(),
-                    authenticateSavedCredential: true
+                    authenticateSavedCredential: true,
+                    placement: placement
                 )
             } else if selectedPolicy == .replace {
                 _ = performExtraction(
@@ -1057,7 +1116,8 @@ final class AppModel {
                     password: nil,
                     replacementApproval:
                         preflight.makeDestructiveReplacementApproval(),
-                    credentialLease: nil
+                    credentialLease: nil,
+                    placement: placement
                 )
             } else {
                 await preflightExtraction(
@@ -1066,7 +1126,8 @@ final class AppModel {
                     policy: selectedPolicy,
                     selectedEntries: selectedEntries,
                     requestGeneration: requestGeneration,
-                    allowRememberedCredential: allowRememberedCredential
+                    allowRememberedCredential: allowRememberedCredential,
+                    placement: placement
                 )
             }
         }
@@ -1083,7 +1144,8 @@ final class AppModel {
     private func performExtractionUsingCurrentCredential(
         preflight: ExtractionPreflight,
         replacementApproval: DestructiveReplacementApproval?,
-        authenticateSavedCredential: Bool
+        authenticateSavedCredential: Bool,
+        placement: SelectionPlacement?
     ) async {
         let archive = preflight.archive.url
         if authenticateSavedCredential,
@@ -1111,7 +1173,8 @@ final class AppModel {
             preflight: preflight,
             password: credentialLease?.password,
             replacementApproval: replacementApproval,
-            credentialLease: credentialLease
+            credentialLease: credentialLease,
+            placement: placement
         )
     }
 
@@ -1122,7 +1185,8 @@ final class AppModel {
         preflight: ExtractionPreflight,
         password: String?,
         replacementApproval: DestructiveReplacementApproval?,
-        credentialLease: ArchiveCredentials.Lease?
+        credentialLease: ArchiveCredentials.Lease?,
+        placement: SelectionPlacement?
     ) -> Bool {
         let archive = preflight.archive.url
         let destination = preflight.destination
@@ -1142,14 +1206,27 @@ final class AppModel {
             kind: .extract, state: .running, progress: 0,
             currentItem: String(localized: "Starting…"), detail: "")
         let verification = passwordVerificationGeneration(for: archive)
-        run(op, outputURL: destination, onComplete: { [weak self] output in
+        let placementOutcome = SelectionPlacementOutcome()
+        // A placement extracts into a hidden staging directory; the queue,
+        // notification, and "After extracting" preferences refer to the user's
+        // folder instead.
+        let outputURL = placement?.targetFolder ?? destination
+        run(op, outputURL: outputURL, onComplete: { [weak self] output in
             guard let self else { return }
             self.confirmPendingPasswordSave(
                 for: archive,
                 password: password,
                 context: .extraction
             )
-            self.handlePostExtraction(archive: archive, destination: output ?? destination)
+            if let placement {
+                self.handleSelectionPlacementCompletion(
+                    archive: archive,
+                    placement: placement,
+                    moved: placementOutcome.movedURLs
+                )
+            } else {
+                self.handlePostExtraction(archive: archive, destination: output ?? destination)
+            }
         }, onFirstProgress: { [weak self] in
             self?.resolvePasswordVerification(generation: verification, verdict: .correct)
         }, onPasswordFailure: { [weak self] error in
@@ -1169,12 +1246,18 @@ final class AppModel {
                     await self?.performExtractionUsingCurrentCredential(
                         preflight: preflight,
                         replacementApproval: replacementApproval,
-                        authenticateSavedCredential: false
+                        authenticateSavedCredential: false,
+                        placement: placement
                     )
                 }
             }
-        }, onTerminal: { [weak self] _ in
+        }, onTerminal: { [weak self] succeeded in
             guard let self else { return }
+            // Failed or cancelled: the staging directory is this operation's
+            // own private directory, so its leftovers are safe to remove.
+            if !succeeded, placement != nil {
+                SelectionPlacementRelocation.discardStaging(destination)
+            }
             self.resolvePasswordVerification(
                 generation: verification,
                 verdict: .indeterminate
@@ -1185,11 +1268,18 @@ final class AppModel {
                 credentialLease,
                 discardWhenUnused: !isOpen
             )
-        }, retainsRetryAction: password == nil) { [bridge] in
-            bridge.extract(
+        }, retainsRetryAction: password == nil) { [bridge, placement, placementOutcome] in
+            let base = bridge.extract(
                 preflight: preflight,
                 password: password,
                 replacementApproval: replacementApproval
+            )
+            guard let placement else { return base }
+            return SelectionPlacementRelocation.stream(
+                wrapping: base,
+                staging: destination,
+                placement: placement,
+                outcome: placementOutcome
             )
         }
         return true
@@ -1358,14 +1448,46 @@ final class AppModel {
 
             // Move the source archive to Trash if requested. Close it from the
             // sidebar first so the workspace never points at a trashed file.
-            if XZIPDefaults.movesToTrashAfterExtract {
-                self.editSaveBack.endEditing(forArchive: archive)
-                if let open = self.openArchives.first(where: { $0.url == archive }) {
-                    self.closeArchive(open.id)
-                }
-                try? FileManager.default.trashItem(at: archive, resultingItemURL: nil)
-            }
+            self.moveSourceArchiveToTrashAfterExtractionIfRequested(archive)
         }
+    }
+
+    /// Completion for a selection placement: the selected items were moved out
+    /// of the staging directory into `placement.targetFolder` by name, so only
+    /// those items — never the whole destination folder — get quarantined or
+    /// revealed.
+    private func handleSelectionPlacementCompletion(
+        archive: URL,
+        placement: SelectionPlacement,
+        moved: [URL]
+    ) {
+        let keepQuarantine = XZIPDefaults.quarantinesApps
+        Task {
+            for url in moved {
+                await QuarantineService.apply(keepQuarantine: keepQuarantine, at: url)
+            }
+            switch XZIPDefaults.afterExtractAction {
+            case .reveal:
+                NSWorkspace.shared.activateFileViewerSelecting(
+                    moved.isEmpty ? [placement.targetFolder] : moved
+                )
+            case .open:
+                NSWorkspace.shared.open(placement.targetFolder)
+            case .nothing:
+                break
+            }
+            self.moveSourceArchiveToTrashAfterExtractionIfRequested(archive)
+        }
+    }
+
+    /// Shared by the whole-archive and selection-placement completion paths.
+    private func moveSourceArchiveToTrashAfterExtractionIfRequested(_ archive: URL) {
+        guard XZIPDefaults.movesToTrashAfterExtract else { return }
+        editSaveBack.endEditing(forArchive: archive)
+        if let open = openArchives.first(where: { $0.url == archive }) {
+            closeArchive(open.id)
+        }
+        try? FileManager.default.trashItem(at: archive, resultingItemURL: nil)
     }
 
     /// Create a new folder inside the current archive from the selection (5a).

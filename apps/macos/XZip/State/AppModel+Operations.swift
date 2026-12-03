@@ -202,3 +202,137 @@ extension AppModel {
         mutate(&operations[index])
     }
 }
+
+// MARK: - Selection placement
+
+/// Carries the moved URLs from the extraction stream to its completion handler.
+final class SelectionPlacementOutcome: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage: [URL] = []
+
+    var movedURLs: [URL] { lock.withLock { storage } }
+
+    func record(_ urls: [URL]) {
+        lock.withLock { storage = urls }
+    }
+}
+
+/// Moves the items of a selection extraction out of the operation's staging
+/// directory and into the user's folder, directly by name.
+///
+/// The transactional extraction publishes a tree mirroring the in-archive
+/// paths; keeping that tree would leave the item buried under
+/// `archive-name/parent/dirs/`. Relocation renames each selected top-level
+/// node into the target instead, so the result matches what dragging the item
+/// out of the browser delivers. APFS compares names case-insensitively, so an
+/// occupied name is uniquified ("Info 2.plist") rather than overwritten.
+enum SelectionPlacementRelocation {
+
+    /// Forwards `base`'s progress and relocates once it completes, so the
+    /// operation is not marked complete until the items are in place.
+    static func stream(
+        wrapping base: AsyncThrowingStream<Double, Error>,
+        staging: URL,
+        placement: SelectionPlacement,
+        outcome: SelectionPlacementOutcome
+    ) -> AsyncThrowingStream<Double, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await fraction in base {
+                        try Task.checkCancellation()
+                        continuation.yield(fraction)
+                    }
+                    let moved = try relocate(staging: staging, placement: placement)
+                    outcome.record(moved)
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { @Sendable reason in
+                if case .cancelled = reason { task.cancel() }
+            }
+        }
+    }
+
+    static func relocate(
+        staging: URL,
+        placement: SelectionPlacement
+    ) throws -> [URL] {
+        let manager = FileManager.default
+        guard manager.fileExists(atPath: placement.targetFolder.path) else {
+            throw SelectionPlacementError.missingDestination
+        }
+        var existing = Set(
+            (try? manager.contentsOfDirectory(atPath: placement.targetFolder.path)) ?? []
+        )
+        var moved: [URL] = []
+        for item in placement.items {
+            let source = staging.appendingPathComponent(item.archivePath)
+            guard manager.fileExists(atPath: source.path) else { continue }
+            let name = FolderBrowsing.uniqueName(desired: item.name, existing: existing)
+            existing.insert(name)
+            let destination = placement.targetFolder.appendingPathComponent(name)
+            try manager.moveItem(at: source, to: destination)
+            moved.append(destination)
+        }
+        guard !moved.isEmpty else {
+            throw SelectionPlacementError.nothingExtracted
+        }
+        removeEmptyDirectories(under: staging)
+        return moved
+    }
+
+    /// Removes the private staging directory after a failed or cancelled
+    /// operation. Only ever called for a directory this app minted.
+    static func discardStaging(_ staging: URL) {
+        try? FileManager.default.removeItem(at: staging)
+    }
+
+    /// Depth-first, empty-directory-only pruning. Files are never touched, so a
+    /// staging directory that somehow holds something unexpected is left in
+    /// place instead of being deleted wholesale.
+    private static func removeEmptyDirectories(under root: URL) {
+        let manager = FileManager.default
+        guard let enumerator = manager.enumerator(
+            at: root,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+        ) else { return }
+        var directories: [URL] = []
+        for case let url as URL in enumerator {
+            let values = try? url.resourceValues(
+                forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+            )
+            // Check the link flag first: `.isDirectoryKey` follows links.
+            if values?.isSymbolicLink == true { continue }
+            if values?.isDirectory == true { directories.append(url) }
+        }
+        for directory in directories.sorted(
+            by: { $0.pathComponents.count > $1.pathComponents.count }
+        ) {
+            guard let contents = try? manager.contentsOfDirectory(atPath: directory.path),
+                  contents.isEmpty
+            else { continue }
+            try? manager.removeItem(at: directory)
+        }
+        if let contents = try? manager.contentsOfDirectory(atPath: root.path),
+           contents.isEmpty {
+            try? manager.removeItem(at: root)
+        }
+    }
+}
+
+enum SelectionPlacementError: LocalizedError {
+    case nothingExtracted
+    case missingDestination
+
+    var errorDescription: String? {
+        switch self {
+        case .nothingExtracted:
+            return String(localized: "Nothing was extracted from the archive.")
+        case .missingDestination:
+            return String(localized: "The destination folder no longer exists.")
+        }
+    }
+}

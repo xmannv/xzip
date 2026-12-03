@@ -467,4 +467,63 @@ final class SevenZipStagingExtractionTests: XCTestCase {
             )
         }
     }
+
+    /// The transactional (production) path inventories node kinds from `-slt`,
+    /// extracts into staging, then enforces the authority. A versioned-framework
+    /// symlink chain must survive that whole chain of checks.
+    func testExtractToEmptyStagingDirectoryRestoresSymlinkChains() async throws {
+        try TestSupport.requireSevenZip()
+        let src = workDir.appendingPathComponent("chain-src")
+        let framework = src.appendingPathComponent(
+            "App.app/Contents/Frameworks/Sparkle.framework"
+        )
+        let versionA = framework.appendingPathComponent("Versions/A")
+        try FileManager.default.createDirectory(
+            at: versionA, withIntermediateDirectories: true
+        )
+        try "binary".write(
+            to: versionA.appendingPathComponent("Sparkle"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: framework.appendingPathComponent("Versions/Current").path,
+            withDestinationPath: "A"
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: framework.appendingPathComponent("Sparkle").path,
+            withDestinationPath: "Versions/Current/Sparkle"
+        )
+        let archive = workDir.appendingPathComponent("chain.zip")
+        try TestSupport.writeZipPreservingSymlinks(of: "App.app", in: src, to: archive)
+
+        let inventory = try await engine.freshExtractionInventory(
+            archive: archive, selectedEntries: [], password: nil, policy: .production)
+        let link = inventory.entries.first {
+            $0.path.hasSuffix("/Sparkle.framework/Sparkle")
+        }
+        XCTAssertEqual(link?.kind, .symbolicLink)
+        let authority = try StagingWriteAuthority.fromInventory(inventory)
+
+        let staging = workDir.appendingPathComponent("chain-staging")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        _ = try await TestSupport.drain(engine.extractToEmptyStagingDirectory(
+            archive: archive,
+            destination: staging,
+            selectedEntries: [],
+            authority: authority,
+            preserveTimestamps: false,
+            policy: .production,
+            password: nil
+        ))
+
+        let stagedLink = staging.appendingPathComponent(
+            "App.app/Contents/Frameworks/Sparkle.framework/Sparkle"
+        )
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(atPath: stagedLink.path),
+            "Versions/Current/Sparkle"
+        )
+        XCTAssertEqual(try String(contentsOf: stagedLink, encoding: .utf8), "binary")
+    }
 }

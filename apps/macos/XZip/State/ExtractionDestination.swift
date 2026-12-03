@@ -42,3 +42,35 @@ enum ExtractionDestination {
         return stripped.isEmpty ? archive.lastPathComponent : stripped
     }
 }
+
+/// A partial extraction: only `items`, each placed directly in `targetFolder`
+/// under its own name.
+///
+/// Full-archive extraction wraps in a folder named after the archive (see
+/// `ExtractionDestination.folder(for:in:)`) so a hundred loose entries cannot
+/// scatter across Downloads. That wrapper is counterproductive for a selection:
+/// the user asked for these items, and keeping the in-archive parent path would
+/// bury a single file at `Downloads/CodeRunner-4.6/CodeRunner.app/Contents/Info.plist`.
+/// Selected items land flat instead — `Downloads/Info.plist` — matching what
+/// dragging the item out of the browser delivers.
+struct SelectionPlacement: Sendable, Equatable {
+    struct Item: Sendable, Equatable {
+        /// In-archive path: what 7zz extracts.
+        let archivePath: String
+        /// Name the item takes in the destination folder.
+        let name: String
+    }
+
+    let targetFolder: URL
+    let items: [Item]
+
+    /// Hidden directory inside the target that the transactional extraction
+    /// publishes into. `SelectionPlacementRelocation` moves the items out and
+    /// removes it, so it never lingers in the user's folder.
+    static func stagingDirectory(in targetFolder: URL) -> URL {
+        targetFolder.appendingPathComponent(
+            ".xzip-extract-\(UUID().uuidString)",
+            isDirectory: true
+        )
+    }
+}

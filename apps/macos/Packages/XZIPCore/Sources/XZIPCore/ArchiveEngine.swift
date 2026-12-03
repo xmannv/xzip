@@ -891,6 +891,8 @@ public enum ArchiveEngineError: Error, LocalizedError, Sendable {
     case wrongPassword
     case corruptedArchive(String)
     case pathTraversalDetected(String)
+    /// An extracted symbolic link whose target resolves outside the destination.
+    case unsafeSymlink(entry: String, target: String)
     case unsupportedEntryName(entry: String, reason: String)
     case engineFailure(String)
     /// Entries were named explicitly for extraction but are not present in the
@@ -914,6 +916,11 @@ public enum ArchiveEngineError: Error, LocalizedError, Sendable {
             return String(localized: "Archive appears to be corrupted: \(d)", bundle: .main)
         case .pathTraversalDetected(let p):
             return String(localized: "Unsafe entry path blocked: \(p)", bundle: .main)
+        case .unsafeSymlink(let entry, let target):
+            return String(
+                localized: "Unsafe symbolic link blocked: \(entry) -> \(target)",
+                bundle: .main
+            )
         case .unsupportedEntryName(let entry, let reason):
             return String(localized: "Unsupported entry name: \(entry). \(reason)", bundle: .main)
         case .engineFailure(let d):

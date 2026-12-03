@@ -191,11 +191,26 @@ enum TestSupport {
         return URL(fileURLWithPath: path)
     }
 
+    /// Zips `directoryName` from `parent` with Info-ZIP, preserving the symbolic
+    /// links inside it (the fixture shape of a versioned framework bundle).
+    static func writeZipPreservingSymlinks(
+        of directoryName: String,
+        in parent: URL,
+        to archive: URL
+    ) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/zip")
+        process.arguments = ["-y", "-q", "-r", archive.path, directoryName]
+        process.currentDirectoryURL = parent
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0, "zip -y should succeed")
+    }
+
     /// Minimal store-only zip with a single UTF-8-flagged entry, written byte by
     /// byte so the entry name keeps its exact normalization (compressing real
     /// files can't do that reliably: Foundation-created names are NFD on disk).
-    static func writeStoredZip(entryName: String, content: String, to url: URL) throws {
-        let name = Array(entryName.utf8)
+    static func writeStoredZip(entryName: String, content: String, to url: URL) throws {        let name = Array(entryName.utf8)
         let body = Array(content.utf8)
         let crc = crc32(body)
 

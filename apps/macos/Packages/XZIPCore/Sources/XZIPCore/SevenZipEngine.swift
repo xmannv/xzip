@@ -539,6 +539,12 @@ public struct SevenZipEngine: ArchiveEngine {
                         withholdsTerminalCompletion: destinationParent != nil,
                         continuation: continuation
                     )
+                    try Self.verifyExtractedSymlinks(
+                        root: operationDestination,
+                        entries: entries,
+                        selectedEntries: options.selectedEntries,
+                        excluding: preexistingPaths
+                    )
 
                     if let destinationParent {
                         try Task.checkCancellation()
@@ -656,6 +662,14 @@ public struct SevenZipEngine: ArchiveEngine {
             args.append("-scsUTF-8")
             args.append("-i@\(entryListFile.path)")
         }
+        // 7-Zip 25.01 hardened link creation (CVE-2025-55188) and now refuses
+        // any link whose target path travels through another link. That rejects
+        // the standard versioned-framework layout (`Sparkle ->
+        // Versions/Current/Sparkle` with `Versions/Current -> A`), even though
+        // the link stays inside the destination. `-snld20` restores link
+        // creation; `verifyExtractedSymlinks` re-applies the containment checks
+        // this switch bypasses.
+        args.append("-snld20")
         // The password is NOT placed on argv (where `ps` could read it); it is
         // fed to 7zz's `Enter password:` prompt via stdin by the caller. An empty
         // stdin (no password) sends EOF, so 7zz never blocks on the prompt.
@@ -722,6 +736,163 @@ public struct SevenZipEngine: ArchiveEngine {
                 throw ArchiveEngineError.pathTraversalDetected(entry.path)
             }
         }
+    }
+
+    /// Blocks an extracted symbolic link whose target resolves outside the
+    /// extraction root.
+    ///
+    /// `-snld20` bypasses 7-Zip's default link-creation checks so legitimate
+    /// framework link chains extract; this audit — run after 7zz exits and
+    /// before the tree is published — restores the containment guarantee, so
+    /// absolute links and `../` escapes are still refused.
+    ///
+    /// Only paths this operation wrote are audited: a node that does not exist
+    /// (unselected, or skipped by a conflict policy) and a node excluded as
+    /// pre-existing are out of scope.
+    static func verifyExtractedSymlinks(
+        root: URL,
+        entries: [ArchiveEntry],
+        selectedEntries: [String],
+        excluding excludedAbsolutePaths: Set<String> = []
+    ) throws {
+        guard let canonicalRoot = canonicalPath(root.path) else {
+            throw ArchiveEngineError.engineFailure(
+                "Could not inspect the extraction destination."
+            )
+        }
+        let selection = Set(selectedEntries)
+        for entry in entries {
+            guard isSelected(path: entry.path, selection: selection) else {
+                continue
+            }
+            let node = root.appendingPathComponent(entry.path)
+            guard !excludedAbsolutePaths.contains(node.path) else { continue }
+            switch extractedSymlinkTarget(atPath: node.path) {
+            case .none:
+                continue
+            case .unreadable:
+                throw ArchiveEngineError.engineFailure(
+                    "Unreadable symbolic link: \(entry.path)"
+                )
+            case let .target(target):
+                guard symlinkTargetIsContained(
+                    target,
+                    at: node,
+                    root: canonicalRoot
+                ) else {
+                    throw ArchiveEngineError.unsafeSymlink(
+                        entry: entry.path,
+                        target: target
+                    )
+                }
+            }
+        }
+    }
+
+    /// Whether `target`, the payload of the symlink at `linkURL`, resolves to a
+    /// path inside `root` under the kernel's symlink semantics.
+    static func symlinkTargetIsContained(
+        _ target: String,
+        at linkURL: URL,
+        root: String
+    ) -> Bool {
+        guard !target.isEmpty,
+              !target.hasPrefix("/"),
+              !target.utf8.contains(0)
+        else { return false }
+
+        let candidate = linkURL.deletingLastPathComponent()
+            .appendingPathComponent(target).path
+        guard let resolved = resolveExistingPrefix(of: candidate, inside: root)
+        else { return false }
+        return isPath(resolved, inside: root)
+    }
+
+    /// `realpath(3)`-style resolution that tolerates a missing tail.
+    ///
+    /// The longest existing prefix is resolved with symlinks followed; the
+    /// components that do not exist — a missing node has no on-disk children,
+    /// so none of them can be a link — are then applied lexically. Every
+    /// intermediate result must stay inside `root`.
+    private static func resolveExistingPrefix(
+        of path: String,
+        inside root: String
+    ) -> String? {
+        var prefix = path
+        var tail: [String] = []
+        while true {
+            if let resolvedPrefix = canonicalPath(prefix) {
+                var resolved = resolvedPrefix
+                for component in tail {
+                    switch component {
+                    case "", ".":
+                        continue
+                    case "..":
+                        resolved = URL(fileURLWithPath: resolved)
+                            .deletingLastPathComponent().path
+                    default:
+                        resolved += resolved.hasSuffix("/")
+                            ? component
+                            : "/" + component
+                    }
+                    guard isPath(resolved, inside: root) else { return nil }
+                }
+                return resolved
+            }
+            switch errno {
+            case ENOENT, ENOTDIR:
+                break
+            default:
+                // ELOOP, EACCES, ENAMETOOLONG, … — never guess.
+                return nil
+            }
+            let url = URL(fileURLWithPath: prefix)
+            let parent = url.deletingLastPathComponent()
+            guard parent.path != prefix, tail.count < 4096 else { return nil }
+            tail.insert(url.lastPathComponent, at: 0)
+            prefix = parent.path
+        }
+    }
+
+    static func canonicalPath(_ path: String) -> String? {
+        var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+        return path.withCString { cPath -> String? in
+            guard realpath(cPath, &buffer) != nil else { return nil }
+            let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+    }
+
+    private static func isPath(_ path: String, inside root: String) -> Bool {
+        path == root || path.hasPrefix(root + "/")
+    }
+
+    private enum ExtractedSymlinkTarget {
+        case none
+        case target(String)
+        case unreadable
+    }
+
+    /// Reads the on-disk target of the node at `path` without following it.
+    /// `none` means the node is absent or not a link; a link whose payload
+    /// cannot be read as UTF-8 is `unreadable` so callers fail closed.
+    private static func extractedSymlinkTarget(atPath path: String) -> ExtractedSymlinkTarget {
+        var info = stat()
+        guard lstat(path, &info) == 0 else { return .none }
+        guard (info.st_mode & S_IFMT) == S_IFLNK else { return .none }
+
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        let count = buffer.withUnsafeMutableBytes { raw in
+            readlink(
+                path,
+                raw.baseAddress?.assumingMemoryBound(to: CChar.self),
+                raw.count
+            )
+        }
+        guard count > 0, count < buffer.count,
+              let target = String(bytes: buffer.prefix(count), encoding: .utf8)
+        else { return .unreadable }
+        return .target(target)
     }
 
     // MARK: - Listing

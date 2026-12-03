@@ -420,14 +420,11 @@ struct ArchiveBrowserView: View {
 
     // MARK: - Actions
 
-    /// Extract the given entries to the archive's own folder. Empty `entries`
-    /// would extract everything, but callers always pass the selection.
+    /// Extract the given entries into the archive's own folder, each item
+    /// directly by name next to the archive.
     private func extractSelected(_ entries: [ArchiveEntry]) {
-        guard let archive = model.currentArchive?.url else { return }
-        model.startExtraction(
-            archive: archive,
-            destination: archive.deletingLastPathComponent(),
-            selectedEntries: entries.map(\.path))
+        guard let archive = model.currentArchive?.url, !entries.isEmpty else { return }
+        model.extractSelection(entries, to: archive.deletingLastPathComponent())
     }
 
     private func chooseDestinationAndExtract(_ entries: [ArchiveEntry]) {
@@ -435,9 +432,8 @@ struct ArchiveBrowserView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.prompt = "Extract"
-        if panel.runModal() == .OK, let url = panel.url, let archive = model.currentArchive?.url {
-            model.startExtraction(
-                archive: archive, destination: url, selectedEntries: entries.map(\.path))
+        if panel.runModal() == .OK, let url = panel.url {
+            model.extractSelection(entries, to: url)
         }
     }
 

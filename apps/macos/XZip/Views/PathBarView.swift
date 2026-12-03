@@ -75,14 +75,11 @@ struct PathBarView: View {
     @ViewBuilder
     private func destinationChip(_ title: LocalizedStringKey, url: URL?) -> some View {
         Button {
-            guard let url, let archive = model.currentArchive?.url else { return }
-            // Into a folder named after the archive. Passing `url` through meant
-            // one click here could scatter an archive's entire contents across
-            // Desktop or Downloads.
-            model.startExtraction(
-                archive: archive,
-                destination: ExtractionDestination.folder(for: archive, in: url)
-            )
+            guard let url else { return }
+            // A selection extracts exactly those items into `url` by name;
+            // with nothing selected this is the whole archive into a folder
+            // named after it (see `extractToFolder`).
+            model.extractToFolder(url)
         } label: {
             Text(title)
                 .font(.caption)
@@ -118,11 +115,8 @@ struct PathBarView: View {
         panel.canChooseDirectories = true
         panel.canChooseFiles = false
         panel.prompt = "Extract"
-        if panel.runModal() == .OK, let url = panel.url, let archive = model.currentArchive?.url {
-            model.startExtraction(
-                archive: archive,
-                destination: ExtractionDestination.folder(for: archive, in: url)
-            )
+        if panel.runModal() == .OK, let url = panel.url {
+            model.extractToFolder(url)
         }
     }
 }

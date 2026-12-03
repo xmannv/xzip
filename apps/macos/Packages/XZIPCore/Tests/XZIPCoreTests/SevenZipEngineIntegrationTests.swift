@@ -407,4 +407,124 @@ final class SevenZipEngineIntegrationTests: XCTestCase {
         XCTAssertEqual(Array(entries[0].path.utf8), Array(name.utf8),
                        "stored entry name should keep the on-disk NFC bytes")
     }
+
+    // MARK: - Symlink chains (versioned framework layout)
+
+    /// 7-Zip 25.01+ refuses links whose target travels through another link
+    /// (`Dangerous link via another link`), which is exactly how versioned
+    /// framework bundles are laid out. Extraction passes `-snld20` so these
+    /// links are created, and the containment audit must accept them.
+    func testExtractRestoresFrameworkSymlinkChains() async throws {
+        let src = workDir.appendingPathComponent("src")
+        let framework = src.appendingPathComponent(
+            "App.app/Contents/Frameworks/Sparkle.framework"
+        )
+        let versionA = framework.appendingPathComponent("Versions/A")
+        try FileManager.default.createDirectory(
+            at: versionA.appendingPathComponent("Resources"),
+            withIntermediateDirectories: true
+        )
+        try "binary".write(
+            to: versionA.appendingPathComponent("Sparkle"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try "plist".write(
+            to: versionA.appendingPathComponent("Resources/Info.plist"),
+            atomically: true,
+            encoding: .utf8
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: framework.appendingPathComponent("Versions/Current").path,
+            withDestinationPath: "A"
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: framework.appendingPathComponent("Sparkle").path,
+            withDestinationPath: "Versions/Current/Sparkle"
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: framework.appendingPathComponent("Resources").path,
+            withDestinationPath: "Versions/Current/Resources"
+        )
+
+        let archive = workDir.appendingPathComponent("framework.zip")
+        try TestSupport.writeZipPreservingSymlinks(of: "App.app", in: src, to: archive)
+        let outDir = workDir.appendingPathComponent("framework-out")
+        _ = try await TestSupport.drain(engine.extract(
+            archive: archive, destination: outDir,
+            options: ExtractionOptions(overwrite: true)))
+
+        let extractedFramework = outDir.appendingPathComponent(
+            "App.app/Contents/Frameworks/Sparkle.framework"
+        )
+        XCTAssertEqual(
+            try FileManager.default.destinationOfSymbolicLink(
+                atPath: extractedFramework.appendingPathComponent("Sparkle").path
+            ),
+            "Versions/Current/Sparkle"
+        )
+        let binary = try String(
+            contentsOf: extractedFramework.appendingPathComponent("Sparkle"),
+            encoding: .utf8
+        )
+        XCTAssertEqual(binary, "binary", "chain should resolve to the real binary")
+        let plist = try String(
+            contentsOf: extractedFramework.appendingPathComponent("Resources/Info.plist"),
+            encoding: .utf8
+        )
+        XCTAssertEqual(plist, "plist")
+    }
+
+    /// `-snld20` also disables 7-Zip's rejection of links escaping the
+    /// destination; the post-extraction audit must still refuse them.
+    func testExtractRejectsSymlinkEscapingDestination() async throws {
+        let src = workDir.appendingPathComponent("escape-src")
+        let payload = src.appendingPathComponent("payload")
+        try FileManager.default.createDirectory(
+            at: payload, withIntermediateDirectories: true
+        )
+        try FileManager.default.createSymbolicLink(
+            atPath: payload.appendingPathComponent("escape").path,
+            withDestinationPath: "../../outside"
+        )
+        let archive = workDir.appendingPathComponent("escape.zip")
+        try TestSupport.writeZipPreservingSymlinks(of: "payload", in: src, to: archive)
+
+        let outDir = workDir.appendingPathComponent("escape-out")
+        await XCTAssertThrowsErrorAsync {
+            try await TestSupport.drain(self.engine.extract(
+                archive: archive, destination: outDir,
+                options: ExtractionOptions(overwrite: true)))
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(
+                atPath: outDir.appendingPathComponent("payload/escape").path
+            ),
+            "escaping link must not survive the failed extraction"
+        )
+    }
+
+    /// The containment check itself: a dangling target that stays inside is
+    /// fine (7-Zip allows those by default), while any upward escape is not.
+    func testSymlinkContainmentAudit() throws {
+        let root = workDir.appendingPathComponent("containment")
+        let nested = root.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(
+            at: nested, withIntermediateDirectories: true
+        )
+        let link = nested.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(
+            atPath: link.path, withDestinationPath: "missing.txt"
+        )
+        let canonicalRoot = try XCTUnwrap(SevenZipEngine.canonicalPath(root.path))
+        XCTAssertTrue(SevenZipEngine.symlinkTargetIsContained(
+            "missing.txt", at: link, root: canonicalRoot
+        ))
+        XCTAssertFalse(SevenZipEngine.symlinkTargetIsContained(
+            "../../outside", at: link, root: canonicalRoot
+        ))
+        XCTAssertFalse(SevenZipEngine.symlinkTargetIsContained(
+            "/etc/passwd", at: link, root: canonicalRoot
+        ))
+    }
 }
